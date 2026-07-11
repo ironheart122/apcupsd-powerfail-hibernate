@@ -1,0 +1,78 @@
+#!/bin/sh
+#
+# /etc/apcupsd/onbattery
+#
+# CUSTOM (installed 2026-06-15; battery-aware update 2026-06-22): when the UPS
+# goes on battery (AC mains lost), ride out a grace period and then trigger a UPS
+# killpower + hibernate -- but bail out and hibernate EARLY if the battery is
+# running low. The early-out matters on an unstable grid: the battery may not
+# have fully recharged from an earlier outage, so a fixed grace could outlast the
+# remaining runtime and let it drain to nothing. We hibernate on whichever comes
+# first: grace elapsed, OR battery charge / runtime below a safe floor. The
+# hibernate handler then arms UPS killpower (see apc-powerfail-hibernate): the UPS
+# goes off and stays off while mains is absent -- so it does NOT drain into the
+# hibernated PC during the outage -- and restores output when mains returns.
+#
+# apccontrol calls this with $1 = UPS name on the "onbattery" event (raised after
+# ONBATTERYDELAY seconds of sustained battery, 6s in apcupsd.conf). Exiting 99
+# tells apccontrol to skip its default action (a wall message).
+#
+# Tunables:
+#   GRACE     - max seconds to ride on battery before hibernating (re-checks
+#               every POLL s, bails the instant AC returns). 0 = hibernate now.
+#   POLL      - re-check interval, seconds.
+#   LOWCHARGE - hibernate early if battery charge % falls to/below this.
+#   LOWTIME   - hibernate early if estimated runtime (minutes) falls to/below this.
+#   env APCUPSD_ONBATTERY_DRYRUN=1 - log intent, do not wait or hibernate.
+
+GRACE=180
+POLL=10
+LOWCHARGE=35
+LOWTIME=4
+
+UPS="$1"
+LOG() { logger -t apcupsd-onbattery "$*"; }
+
+LOG "AC power lost on UPS '${UPS}' (grace=${GRACE}s charge_floor=${LOWCHARGE}% time_floor=${LOWTIME}min dryrun=${APCUPSD_ONBATTERY_DRYRUN:-0})"
+
+if [ "${APCUPSD_ONBATTERY_DRYRUN:-0}" = "1" ]; then
+    LOG "DRY RUN: would wait up to ${GRACE}s (or until battery low) then killpower UPS + hibernate"
+    exit 99
+fi
+
+# Hand off to the standalone unit that powers the UPS off and hibernates. It runs
+# in its own cgroup so it can stop apcupsd to free the USB device. --no-block lets
+# this handler return immediately; we exit 99 right after so apccontrol does not
+# also run its default action.
+trigger() {
+    LOG "$1 -> killpower UPS + hibernate"
+    /usr/bin/systemctl start --no-block apc-powerfail-hibernate.service
+    exit 99
+}
+
+WAITED=0
+while :; do
+    ST=$(/usr/bin/apcaccess status 2>/dev/null)
+
+    # AC back? Stand down.
+    if printf '%s\n' "$ST" | grep -q '^STATUS.*ONLINE'; then
+        LOG "AC restored after ${WAITED}s - not hibernating"
+        exit 99
+    fi
+
+    # Battery getting low? Hibernate now rather than risk draining to empty.
+    CHARGE=$(printf '%s\n' "$ST" | awk -F: '/^BCHARGE/  {print $2+0; exit}')
+    TLEFT=$(printf  '%s\n' "$ST" | awk -F: '/^TIMELEFT/ {print $2+0; exit}')
+    if awk -v c="$CHARGE" -v t="$TLEFT" -v lc="$LOWCHARGE" -v lt="$LOWTIME" \
+           'BEGIN { exit !((c>0 && c<=lc) || (t>0 && t<=lt)) }'; then
+        trigger "Battery low (charge=${CHARGE}% timeleft=${TLEFT}min) after ${WAITED}s on battery"
+    fi
+
+    # Grace exhausted with AC still gone? Hibernate.
+    if [ "${WAITED}" -ge "${GRACE}" ]; then
+        trigger "On battery ${WAITED}s (grace ${GRACE}s) with AC still lost"
+    fi
+
+    sleep "${POLL}"
+    WAITED=$((WAITED + POLL))
+done

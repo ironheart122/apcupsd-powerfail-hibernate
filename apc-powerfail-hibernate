@@ -1,0 +1,53 @@
+#!/bin/sh
+#
+# /usr/local/sbin/apc-powerfail-hibernate
+#
+# Run (via apc-powerfail-hibernate.service) when AC mains has been lost past the
+# grace period defined in /etc/apcupsd/onbattery. It arms the UPS to switch its
+# OWN output off, then hibernates the machine.
+#
+# Why --killpower and NOT --power-off:
+#   --power-off cuts output with essentially NO delay -- it is designed to be the
+#   very last act after a shutdown has all but finished. Issued *before*
+#   `systemctl hibernate` it kills the live machine before the hibernation image
+#   is written (observed 2026-06-22: the box lost power instead of hibernating).
+#   --killpower is the only command with a built-in delay (~10s documented), and
+#   that window is what lets hibernate reach S4 first.
+#
+#   On a USB Back-UPS the turn-off delay is NOT tunable from apcupsd (that knob is
+#   Smart-UPS EEPROM only), so --killpower's delay is what we have to work with.
+#
+# Drain behaviour: --killpower powers the UPS down "in hibernate mode" -- it stays
+# OFF for as long as utility power is absent (so it does NOT drain into the
+# hibernated PC during the outage, which was the original problem) and restores
+# output automatically when mains returns. With BIOS "Restore on AC Power Loss" =
+# On the PC then powers up and resumes from its hibernation image -- fully
+# hands-off. (If you ever want true stay-off-until-I-say behaviour instead, the
+# only route on this unit is to set a long "Turn Off Delay" in the UPS's own
+# front-panel menu and switch this line back to --power-off; see notes.)
+#
+# This runs as its own systemd unit (separate cgroup) so it can safely stop
+# apcupsd.service (freeing the USB HID device for the one-shot killpower client)
+# without being killed along with apcupsd's own event handlers.
+#
+# SAFETY: the UPS cuts power ~10s after the command; the machine should reach S4
+# (~5s on this box) well within that window. If power were ever cut mid-write the
+# only consequence is a failed resume + a clean cold boot -- the root filesystem
+# is synced before the image is written, so there is no corruption or data loss.
+
+LOG() { logger -t apc-powerfail "$*"; }
+
+LOG "Grace elapsed, AC still lost -> stop apcupsd, arm UPS killpower (~10s), hibernate"
+
+# Free the USB HID device so the one-shot killpower client can reach the UPS.
+/usr/bin/systemctl stop apcupsd.service
+
+# Arm the UPS: cut output ~10s from now, restore automatically when mains returns.
+/usr/bin/apcupsd --killpower
+
+# Hibernate. Must reach S4 before the ~10s UPS cutoff (this machine: ~5s).
+/usr/bin/systemctl hibernate
+
+# ---- execution resumes here after wake ----
+LOG "Resumed from hibernate -> restarting apcupsd"
+/usr/bin/systemctl start apcupsd.service

@@ -1,0 +1,10 @@
+[Unit]
+Description=APC power-fail: kill UPS output power, then hibernate
+# Intentionally NO Requires=/After= apcupsd: this unit stops apcupsd itself and
+# must outlive it. Triggered on demand by /etc/apcupsd/onbattery, not at boot.
+
+[Service]
+Type=oneshot
+# `systemctl hibernate` blocks until the machine resumes; never time it out.
+TimeoutStartSec=0
+ExecStart=/usr/local/sbin/apc-powerfail-hibernate
